@@ -11,6 +11,7 @@ import urllib.parse
 import urllib.request
 
 from terminal.journal import DeviceWitness, Journal, JournalError, encode
+from terminal.sync import TerminalSync
 
 
 class NoRedirects(urllib.request.HTTPRedirectHandler):
@@ -57,26 +58,15 @@ class Client:
     def authorize(self, payload):
         return self.request("/v1/gift-card-authorizations", payload)
 
-    def upload(self, journal, events):
-        terminal, incarnation, store = journal.identity
+    def upload_events(self, identity, events):
+        terminal, incarnation, store = identity
         reply = self.request("/v1/event-batches", {
             "terminal_id": terminal, "incarnation": incarnation, "store_id": store, "events": events,
         })
-        journal.acknowledge(events, reply.get("outcomes"))
+        return reply.get("outcomes")
 
-    def sync(self, journal):
-        while events := journal.batch():
-            self.upload(journal, events)
-        after = 0
-        while events := journal.batch(pending=True, after=after):
-            self.upload(journal, events)
-            after = events[-1]["sequence"]
-        if journal.witness is not None:
-            terminal, incarnation, _ = journal.identity
-            reply = self.request("/v1/terminals/" + urllib.parse.quote(terminal, safe="") + "/allowances")
-            if reply.get("incarnation") != incarnation or not isinstance(reply.get("allowances"), list):
-                raise JournalError("invalid allowances response")
-            journal.import_allowances(reply["allowances"], reply.get("device_key"))
+    def fetch_allowances(self, terminal):
+        return self.request("/v1/terminals/" + urllib.parse.quote(terminal, safe="") + "/allowances")
 
 
 def parser():
@@ -139,21 +129,19 @@ def run(journal, args):
     client = Client(args.url, os.environ.get("TERMINAL_TOKEN"))
     if command == "checkout-online":
         return journal.checkout_online(client, args.sale_id, args.amount, args.currency, args.card, args.gift_amount)
-    retry = 1
+    sync = TerminalSync(journal, client)
+    if not args.watch:
+        sync.run_once()
+        return journal.status()
     while True:
         try:
-            client.sync(journal)
+            sync.run_once()
         except JournalError as err:
-            if not args.watch:
-                raise
             print(err, file=sys.stderr, flush=True)
-            time.sleep(retry)
-            retry = min(retry * 2, 60)
+            delay = sync.next_delay(failed=True)
         else:
-            if not args.watch:
-                return journal.status()
-            retry = 1
-            time.sleep(5)
+            delay = sync.next_delay(failed=False)
+        time.sleep(delay)
 
 
 def main():

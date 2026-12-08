@@ -8,6 +8,7 @@ import threading
 import time
 
 from terminal.journal import Journal, JournalError, event_id, require_amount
+from terminal.sync import TerminalSync
 
 ENTER = ("\n", "\r", curses.KEY_ENTER)
 BACK = ("\x1b", "q")
@@ -53,19 +54,18 @@ class SyncWorker:
         journal = None
         try:
             journal = Journal(path, *identity, witness)
-            backoff = 1
+            sync = TerminalSync(journal, client)
             while not self._stop.is_set():
                 self._wake.clear()
                 self.status = "Checking for uploads..."
                 try:
-                    client.sync(journal)
+                    sync.run_once()
                 except (JournalError, sqlite3.Error, OSError) as err:
                     self.status = f"Sync retrying | {err}"
-                    delay = backoff
-                    backoff = min(backoff * 2, 60)
+                    delay = sync.next_delay(failed=True)
                 else:
                     self.status = "Last sync check " + datetime.now().strftime("%H:%M:%S")
-                    delay, backoff = 5, 1
+                    delay = sync.next_delay(failed=False)
                 self._wake.wait(delay)
         except (JournalError, sqlite3.Error, OSError) as err:
             self.status = f"Sync stopped | {err}"
