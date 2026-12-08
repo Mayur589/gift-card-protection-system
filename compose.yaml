@@ -1,0 +1,141 @@
+x-ledger: &ledger
+  build: .
+  environment: &ledger-environment
+    DATABASE_URL: "postgresql://ledger:${POSTGRES_PASSWORD:-ledger-local-demo}@postgres:5432/ledger?sslmode=disable"
+    REQUIRED_SYNC_STANDBY: ledger_standby
+
+x-api: &api
+  <<: *ledger
+  command: ["serve"]
+  environment:
+    <<: *ledger-environment
+    FINANCE_TOKEN: "${FINANCE_TOKEN:-ledger-local-demo-finance-2026-0123456789}"
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:18
+    entrypoint: ["/bin/sh", "/deploy/primary.sh"]
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_command=/deploy/archive-wal.sh %p %f
+    environment: &pg-environment
+      POSTGRES_USER: ledger
+      POSTGRES_DB: ledger
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-ledger-local-demo}"
+    volumes:
+      - primary:/var/lib/postgresql
+      - backup:/archive
+      - ./deploy:/deploy:ro
+      - ./deploy/primary-init.sh:/docker-entrypoint-initdb.d/20-ledger.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ledger"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  standby:
+    image: postgres:18
+    entrypoint: ["/bin/sh", "/deploy/standby.sh"]
+    environment: *pg-environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - standby:/var/lib/postgresql
+      - ./deploy:/deploy:ro
+    restart: unless-stopped
+
+  sync-replication:
+    image: postgres:18
+    entrypoint: ["/bin/sh", "/deploy/enable-sync.sh"]
+    environment: *pg-environment
+    depends_on:
+      standby:
+        condition: service_started
+    volumes:
+      - ./deploy:/deploy:ro
+
+  migrate:
+    <<: *ledger
+    command: ["migrate"]
+    depends_on:
+      sync-replication:
+        condition: service_completed_successfully
+
+  api-a:
+    <<: *api
+
+  api-b:
+    <<: *api
+
+  worker:
+    <<: *ledger
+    command: ["worker", "-snapshot", "/archive/projections/latest.json"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: *ledger-environment
+      FINANCE_REPORT_URL: "${FINANCE_REPORT_URL:-}"
+      FINANCE_REPORT_TOKEN: "${FINANCE_REPORT_TOKEN:-}"
+    volumes:
+      - projections:/archive/projections
+    restart: unless-stopped
+
+  backup:
+    image: postgres:18
+    entrypoint: ["/bin/sh", "/deploy/backup.sh"]
+    environment: *pg-environment
+    depends_on:
+      sync-replication:
+        condition: service_completed_successfully
+    volumes:
+      - backup:/archive
+      - ./deploy:/deploy:ro
+    restart: unless-stopped
+
+  proxy:
+    image: caddy:2
+    environment:
+      LEDGER_HOST: "${LEDGER_HOST:-localhost}"
+    ports:
+      - "127.0.0.1:${LEDGER_HTTPS_PORT:-8443}:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - tls:/data
+    depends_on:
+      api-a:
+        condition: service_started
+      api-b:
+        condition: service_started
+    restart: unless-stopped
+
+  tests:
+    profiles: ["test"]
+    build:
+      context: .
+      target: test
+    environment:
+      LEDGER_TEST_DSN: "postgresql://ledger:${POSTGRES_PASSWORD:-ledger-local-demo}@postgres:5432/ledger?sslmode=disable"
+      LEDGER_LOAD_FIXTURE: "${LEDGER_LOAD_FIXTURE:-1}"
+      LEDGER_REPLAY_BENCH: "${LEDGER_REPLAY_BENCH:-0}"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  primary:
+  standby:
+  backup:
+  projections:
+  tls:
